@@ -20,6 +20,7 @@
     maxRecoveries: 15,           // stop the run if UYAP keeps kicking us out this many times
     recoveryGridTimeoutMs: 30000,
     recoveryTreeTimeoutMs: 45000,
+    afterDate: "",               // optional default cutoff date (e.g. "18/06/2026"); prompt asks on start
   };
 
   const SKIP_TERMS = [
@@ -97,6 +98,78 @@ function getSkipReason(label) {
            node.getAttribute("aria-label") ||
            node.getAttribute("data-item-id") ||
            "evrak";
+  }
+
+  // Parse D/M/YYYY, D.M.YYYY, D-M-YYYY, or YYYY-MM-DD into a timezone-free "YYYY-MM-DD" string.
+  function parseDateStr(str) {
+    const s = String(str || "").trim();
+    let y, m, d;
+    let match = s.match(/^(\d{4})[./-](\d{1,2})[./-](\d{1,2})$/);
+    if (match) {
+      y = Number(match[1]);
+      m = Number(match[2]);
+      d = Number(match[3]);
+    } else {
+      match = s.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
+      if (!match) return null;
+      d = Number(match[1]);
+      m = Number(match[2]);
+      y = Number(match[3]);
+    }
+    if (y < 1900 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+    return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  }
+
+  function formatDateTR(iso) {
+    if (!iso) return "";
+    const [y, m, d] = iso.split("-");
+    return `${d}/${m}/${y}`;
+  }
+
+  function getOwnNodeDate(node) {
+    const title = node.querySelector(":scope > .dx-item div.w-100[title]")?.getAttribute("title") || "";
+    const candidates = [
+      title.match(/Sisteme Gönderildiği Tarih:\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})/)?.[1],
+      title.match(/Onaylandığı Tarih:\s*(\d{1,2}[./-]\d{1,2}[./-]\d{4})/)?.[1],
+      getNodeLabel(node).match(/\b(\d{1,2}[./-]\d{1,2}[./-]\d{4})\s*$/)?.[1],
+    ];
+    for (const raw of candidates) {
+      const parsed = raw && parseDateStr(raw);
+      if (parsed) return parsed;
+    }
+    return null;
+  }
+
+  // Attachments ("Ek 1 - ...") carry no date of their own; inherit from parent evrak.
+  function getNodeDate(node) {
+    let cur = node;
+    while (cur) {
+      const d = getOwnNodeDate(cur);
+      if (d) return d;
+      cur = cur.parentElement?.closest?.("li.dx-treeview-node") || null;
+    }
+    return null;
+  }
+
+  function askAfterDate() {
+    let hint = "";
+    while (true) {
+      const raw = window.prompt(
+        (hint ? hint + "\n\n" : "") +
+        "Enter cutoff date (DD/MM/YYYY, DD.MM.YYYY, or YYYY-MM-DD).\n" +
+        "Only files strictly AFTER this date will be downloaded.\n" +
+        "Leave blank to download all dates, or Cancel to stop:",
+        CFG.afterDate || ""
+      );
+      if (raw === null) return { cancelled: true, date: null };
+      const trimmed = raw.trim();
+      if (!trimmed) return { cancelled: false, date: null };
+      const parsed = parseDateStr(trimmed);
+      if (parsed) return { cancelled: false, date: parsed };
+      hint = `Invalid date: "${trimmed}". Example: 18/06/2026`;
+    }
   }
 
   // "Birim Evrak No" from the tooltip is stable across tree reloads;
@@ -331,7 +404,7 @@ function getSkipReason(label) {
 
   // --------------------------------------------------------------------------
 
-  async function processVisibleNodesPass(caseRef) {
+  async function processVisibleNodesPass(caseRef, afterDate, dateFilteredKeys) {
     let state = loadState();
     let clicked = 0;
 
@@ -351,6 +424,20 @@ function getSkipReason(label) {
       const key = getNodeKey(node);
       const legacyKey = getLegacyNodeKey(node);
       const label = getNodeLabel(node);
+
+      if (afterDate) {
+        const nodeDate = getNodeDate(node);
+        if (nodeDate && nodeDate <= afterDate) {
+          if (!dateFilteredKeys.has(key)) {
+            dateFilteredKeys.add(key);
+            console.log(`Skipping (not after ${formatDateTR(afterDate)}, file date ${formatDateTR(nodeDate)}):`, label);
+          }
+          continue;
+        }
+        if (!nodeDate) {
+          console.warn("Could not determine date for node (downloading anyway):", label);
+        }
+      }
 
       if (state.done[key] || state.done[legacyKey]) continue;
 
@@ -449,10 +536,17 @@ function getSkipReason(label) {
     return { clicked, rescan: false };
   }
 
-  async function expandOneVisibleCollapsedFolder() {
+  async function expandOneVisibleCollapsedFolder(afterDate) {
     const collapsed = [...document.querySelectorAll(
       'li.dx-treeview-node[role="treeitem"][aria-expanded="false"]'
-    )].filter(visible);
+    )].filter(node => {
+      if (!visible(node)) return false;
+      if (afterDate) {
+        const nodeDate = getNodeDate(node);
+        if (nodeDate && nodeDate <= afterDate) return false;
+      }
+      return true;
+    });
 
     if (!collapsed.length) return false;
 
@@ -482,6 +576,18 @@ function getSkipReason(label) {
       alert("Evrak tree not found. Open a dosya (Dosya Görüntüle) so the evrak tree is visible, then rerun.");
       return;
     }
+
+    const { cancelled, date: afterDate } = askAfterDate();
+    if (cancelled) {
+      console.log("Cancelled by user.");
+      return;
+    }
+    console.log(
+      afterDate
+        ? `Date filter active: downloading files strictly after ${formatDateTR(afterDate)} (${afterDate}).`
+        : "Date filter: none (downloading all dates)."
+    );
+
     const rootLabel = rootNode.getAttribute("aria-label") || getNodeLabel(rootNode);
     const caseRef = {
       rootLabel,
@@ -491,6 +597,7 @@ function getSkipReason(label) {
 
     let totalClicked = 0;
     let expanded = 0;
+    const dateFilteredKeys = new Set();
 
     while (true) {
       stopIfLoggedOut();
@@ -502,16 +609,16 @@ function getSkipReason(label) {
       }
 
       // Download whatever is currently visible first.
-      const pass = await processVisibleNodesPass(caseRef);
+      const pass = await processVisibleNodesPass(caseRef, afterDate, dateFilteredKeys);
       totalClicked += pass.clicked;
       if (pass.rescan) continue;
 
       // Then expand only one folder.
-      const didExpand = await expandOneVisibleCollapsedFolder();
+      const didExpand = await expandOneVisibleCollapsedFolder(afterDate);
 
       if (!didExpand) {
         // Final pass after all folders expanded.
-        const finalPass = await processVisibleNodesPass(caseRef);
+        const finalPass = await processVisibleNodesPass(caseRef, afterDate, dateFilteredKeys);
         totalClicked += finalPass.clicked;
         if (finalPass.rescan) continue;
         break;
@@ -530,6 +637,7 @@ function getSkipReason(label) {
     console.table({
       expanded,
       clickedThisRun: totalClicked,
+      skippedByDate: dateFilteredKeys.size,
       savedDone: Object.keys(st.done || {}).length,
       notFound: Object.keys(st.notFound || {}).length,
       failed: (st.failed || []).length,
