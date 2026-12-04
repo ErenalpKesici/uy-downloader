@@ -14,6 +14,9 @@
     longBreakEvery: 20,
     longBreakMinMs: 30000,
     longBreakMaxMs: 80000,
+    dssMaxAttempts: 3,
+    dssBackoffBaseMs: 5000,
+    requestTimeoutMs: 60000,
     stateKey: "UYAP_RECURSIVE_DOWNLOAD_STATE_FAST_V1",
     // "evrak bulunamadı" bounce handling:
     maxNotFoundAttempts: 1,      // 1 = never re-click an evrak that bounced us; 2 = allow one retry
@@ -24,40 +27,32 @@
   };
 
   const SKIP_TERMS = [
-  "teblig",
-  "tebligat",
-  "mazeret",
-  "adres",
-  "talimat",
-  "mutemet",
-  "yakalama",
-  "makbuz",
-  "vekalet"
-];
+    "teblig", "tebligat", "mazeret", "adres", "talimat",
+    "mutemet", "yakalama", "makbuz", "vekalet"
+  ];
+  const TREE_NODE = 'li.dx-treeview-node[role="treeitem"]';
+  const DSS_RE = /\bdssreadexception\b|dokuman saklama|belge alma isleminde hata/;
+  const NOT_FOUND_RE = /(?:evrak|belge)\s+bulunamadi/;
+  const AUTH_RE = /\b(?:http(?:\s+status)?|error|hata|returned)\s*(?:401|403)\b|unauthorized|forbidden|yetkisiz|oturum.*(?:sonlandi|suresi|doldu)/;
 
-function normalizeTR(s) {
-  const map = {
-    "ı": "i", "İ": "i", "I": "i",
-    "ğ": "g", "Ğ": "g",
-    "ü": "u", "Ü": "u",
-    "ş": "s", "Ş": "s",
-    "ö": "o", "Ö": "o",
-    "ç": "c", "Ç": "c"
-  };
+  class AuthError extends Error {}
+  class NotFoundError extends Error {}
+  class DssError extends Error {
+    constructor(message, pid = null) {
+      super(message);
+      this.pid = pid;
+    }
+  }
 
-  return String(s || "")
-    .split("")
-    .map(ch => map[ch] || ch)
-    .join("")
-    .toLowerCase()
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "");
-}
+  function normalizeTR(s) {
+    return String(s || "").replace(/[ıİ]/g, "i").toLowerCase()
+      .normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  }
 
-function getSkipReason(label) {
-  const normalizedLabel = normalizeTR(label);
-  return SKIP_TERMS.find(term => normalizedLabel.includes(normalizeTR(term))) || null;
-}
+  function getSkipReason(label) {
+    const normalized = normalizeTR(label);
+    return SKIP_TERMS.find(term => normalized.includes(term)) || null;
+  }
 
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   const rand = (a, b) => Math.floor(a + Math.random() * (b - a + 1));
@@ -68,11 +63,16 @@ function getSkipReason(label) {
   let recoveries = 0;
 
   function loadState() {
+    let saved;
     try {
-      return JSON.parse(localStorage.getItem(CFG.stateKey)) || { done: {}, failed: [] };
-    } catch {
-      return { done: {}, failed: [] };
+      saved = JSON.parse(localStorage.getItem(CFG.stateKey));
+    } catch {}
+    const state = saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+    for (const name of ["done", "skipped", "notFound", "dssFailed"]) {
+      if (!state[name] || typeof state[name] !== "object" || Array.isArray(state[name])) state[name] = {};
     }
+    if (!Array.isArray(state.failed)) state.failed = [];
+    return state;
   }
 
   function saveState(s) {
@@ -205,7 +205,9 @@ function getSkipReason(label) {
     return node.querySelector(
       ':scope > .dx-item div[role="button"][title="Evrak İndir"], ' +
       ':scope > .dx-item div[role="button"][aria-label="fe icon-download"], ' +
-      ':scope > .dx-item .dx-button[title="Evrak İndir"]'
+      ':scope > .dx-item .dx-button[title="Evrak İndir"], ' +
+      ':scope > .dx-item a[title="Evrak İndir"], ' +
+      ':scope > .dx-item a[aria-label="Evrak İndir"]'
     );
   }
 
@@ -213,8 +215,15 @@ function getSkipReason(label) {
     return node.querySelector(":scope > .dx-item .dx-treeview-toggle-item-visibility");
   }
 
-  function treePresent() {
-    return !!document.querySelector('li.dx-treeview-node[role="treeitem"]');
+  function getRootLabel() {
+    const root = document.querySelector("li.dx-treeview-root-node[aria-label]") ||
+                 document.querySelector(TREE_NODE + '[aria-level="1"]');
+    if (!root || !visible(root)) return null;
+    return (root.getAttribute("aria-label") || getNodeLabel(root)).replace(/\s+/g, " ").trim();
+  }
+
+  function treePresent(caseRef) {
+    return getRootLabel() === caseRef.rootLabel;
   }
 
   function getSwalText() {
@@ -251,58 +260,149 @@ function getSkipReason(label) {
     return err;
   }
 
-  function looksLoggedOut() {
-    const body = document.body?.innerText || "";
-    if (document.querySelector('input[type="password"]')) return true;
-    if (/giriş yap|tekrar giriş|oturum.*(sonlandı|süresi|aç)/i.test(body) && !/Güvenli çıkış/i.test(body)) {
-      return true;
-    }
-    return false;
-  }
-
   function stopIfLoggedOut() {
-    if (!looksLoggedOut()) return;
-    alert(
-      "UYAP oturumu düşmüş gibi görünüyor.\n\n" +
-      "Tekrar giriş yapıp aynı evrak ağacına dön, sonra scripti yeniden çalıştır."
-    );
-    const err = new Error("Logged out");
-    err.__fatal = true;
-    throw err;
+    const body = normalizeTR(document.body?.innerText);
+    const login = document.querySelector('input[type="password"]');
+    const sessionPrompt = /giris yap|oturum.*(?:sonlandi|suresi|doldu)/.test(body) &&
+                          !body.includes("guvenli cikis");
+    const modal = normalizeTR(getSwalText());
+    if (visible(login) || sessionPrompt || AUTH_RE.test(modal) || /^(?:401|403)\b/.test(modal)) {
+      throw new AuthError("UYAP oturumu kapandı veya erişim reddedildi.");
+    }
   }
 
   async function settle() {
     await sleep(rand(500, 1200));
   }
 
-  function looksUnauthorized401() {
-    const body = document.body?.innerText || "";
-    return /401|unauthorized|yetkisiz|oturum.*(sonlandı|süresi|doldu)|exec.*returned.*401/i.test(body);
+  function documentError(text) {
+    const normalized = normalizeTR(text);
+    if (DSS_RE.test(normalized)) {
+      return new DssError("UYAP belge saklama hizmeti hatası.", text.match(/\bpid:\s*(\d+)/i)?.[1]);
+    }
+    if (NOT_FOUND_RE.test(normalized)) return new NotFoundError("UYAP evrakı bulamadı.");
+    if (AUTH_RE.test(normalized)) return new AuthError("UYAP oturumu kapandı veya erişim reddedildi.");
+    return null;
   }
 
-  async function clickDownloadForNode(node) {
-    const btn = getDirectDownloadButton(node);
-    if (!btn || !visible(btn)) return false;
+  function getDownloadUrl(btn) {
+    for (const attribute of ["href", "data-href", "data-url"]) {
+      const value = btn.getAttribute(attribute)?.trim();
+      if (!value || value.startsWith("#")) continue;
+      let url;
+      try {
+        url = new URL(value, window.location.href);
+      } catch {
+        continue;
+      }
+      const endpoint = /\/download_document(?:_[a-z0-9]+)*\.uyap$/i.test(url.pathname);
+      const downloadLink = attribute === "href" && btn.hasAttribute("download");
+      if ((endpoint || downloadLink) && url.origin === window.location.origin &&
+          /^https?:$/.test(url.protocol) && !url.username && !url.password) return url;
+    }
+    return null;
+  }
 
+  function downloadFilename(disposition, fallback, isPdf) {
+    const encoded = /(?:^|;)\s*filename\*\s*=\s*UTF-8'[^']*'([^;]+)/i.exec(disposition)?.[1];
+    let filename;
+    if (encoded) {
+      try { filename = decodeURIComponent(encoded.trim()); } catch {}
+    }
+    const simple = /(?:^|;)\s*filename\s*=\s*(?:"([^"]*)"|([^;]+))/i.exec(disposition);
+    filename ||= (simple?.[1] ?? simple?.[2])?.trim();
+    filename ||= isPdf && !/\.pdf$/i.test(fallback) ? fallback + ".pdf" : fallback;
+    filename = filename.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim().replace(/[. ]+$/, "") || "evrak";
+    if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(filename)) filename = "_" + filename;
+    const extension = filename.match(/\.[a-z0-9]{1,10}$/i)?.[0] || "";
+    return filename.length > 150 ? filename.slice(0, 150 - extension.length) + extension : filename;
+  }
+
+  async function fetchDocument(url, fallback) {
+    const response = await fetch(url, {
+      mode: "same-origin",
+      credentials: "same-origin",
+      signal: AbortSignal.timeout(CFG.requestTimeoutMs)
+    });
+    if (response.status === 401 || response.status === 403) throw new AuthError("HTTP " + response.status);
+
+    const type = (response.headers.get("content-type") || "").toLowerCase();
+    const disposition = response.headers.get("content-disposition") || "";
+    const blob = await response.blob();
+    const prefix = await blob.slice(0, 4096).text();
+    const html = /text\/html|application\/xhtml\+xml/.test(type) ||
+                 /^\s*(?:<!doctype html\b|<html\b|<head\b|<body\b|<form\b)/i.test(prefix);
+    const json = /\b(?:json|problem\+json)\b/.test(type);
+    const pdf = prefix.startsWith("%PDF-");
+    if (!response.ok || html || (!pdf && (blob.size <= 4096 || type.startsWith("text/") || json))) {
+      const error = documentError(prefix);
+      if (error) throw error;
+    }
+    if (response.status === 404 || response.status === 410) throw new NotFoundError("HTTP " + response.status);
+    if (response.status >= 500) throw new DssError("HTTP " + response.status);
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    if (html && /<input\b[^>]*\btype\s*=\s*["']?password\b/i.test(prefix)) {
+      throw new AuthError("UYAP giriş sayfasına yönlendirdi.");
+    }
+    if (!blob.size || html || (json && !/\battachment\b/i.test(disposition))) {
+      throw new Error("UYAP indirilebilir bir belge döndürmedi.");
+    }
+
+    const anchor = document.createElement("a");
+    const blobUrl = URL.createObjectURL(blob);
+    anchor.href = blobUrl;
+    anchor.download = downloadFilename(disposition, fallback, pdf);
+    document.body.appendChild(anchor);
+    try {
+      anchor.click();
+    } finally {
+      anchor.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
+    }
+  }
+
+  async function requestDownload(node, btn, caseRef, label) {
     node.scrollIntoView({ block: "center", inline: "nearest" });
     await sleep(rand(300, 900));
-
     node.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
     btn.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
     await sleep(rand(200, 500));
 
-    await sleep(rand(1400, 2800));
+    stopIfLoggedOut();
+    if (!node.isConnected || !btn.isConnected || !treePresent(caseRef)) return null;
+    const openDialog = getSwalText();
+    if (openDialog) throw fatal("Close the open UYAP dialog and rerun: " + openDialog);
 
-    if (looksUnauthorized401()) {
-      throw fatal(
-        "UYAP HTTP 401 / session expiry detected.\n\n" +
-        "This item was NOT marked as downloaded.\n" +
-        "Log in again, return to the same tree, and rerun the script."
-      );
+    const url = getDownloadUrl(btn);
+    if (url) {
+      await fetchDocument(url, btn.getAttribute("download") || label);
+      return "link";
     }
 
     btn.click();
-    return true;
+    await waitDownload();
+    stopIfLoggedOut();
+    const dialog = getSwalText();
+    if (dialog) {
+      dismissSwal();
+      throw documentError(dialog) || new Error(dialog);
+    }
+    if (!treePresent(caseRef)) throw new Error("UYAP left the evrak tree after the download request.");
+    return "button";
+  }
+
+  async function downloadWithRetry(node, btn, caseRef, label) {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await requestDownload(node, btn, caseRef, label);
+      } catch (error) {
+        if (!(error instanceof DssError) || attempt >= CFG.dssMaxAttempts ||
+            !node.isConnected || !treePresent(caseRef)) throw error;
+
+        console.warn("Retrying DSS error:", label, attempt);
+        await sleep(CFG.dssBackoffBaseMs * 3 ** (attempt - 1) + rand(0, 2000));
+      }
+    }
   }
 
   // ---- "bu evrak bulunamadı" bounce recovery -------------------------------
@@ -312,7 +412,8 @@ function getSkipReason(label) {
   // localStorage state makes the rescan skip everything already downloaded.
 
   function findCaseRow(rows, caseRef) {
-    return rows.find(tr => {
+    const rootWords = normalizeTR(caseRef.rootLabel).split(/[^a-z0-9]+/).filter(Boolean).join(" ");
+    const matches = rows.filter(tr => {
       const cells = [...tr.querySelectorAll("td")].map(td => (td.textContent || "").trim());
       const birim = cells[1] || "";
       const dosyaNo = cells[3] || "";
@@ -320,8 +421,10 @@ function getSkipReason(label) {
       const noMatches = caseRef.dosyaNo
         ? dosyaNo === caseRef.dosyaNo
         : caseRef.rootLabel.includes(dosyaNo);
-      return noMatches && caseRef.rootLabel.includes(birim);
-    }) || null;
+      const courtWords = normalizeTR(birim).split(/[^a-z0-9]+/).filter(Boolean).join(" ");
+      return noMatches && courtWords && (" " + rootWords + " ").includes(" " + courtWords + " ");
+    });
+    return matches.length === 1 ? matches[0] : null;
   }
 
   async function typeIntoGridSearch(text) {
@@ -350,7 +453,7 @@ function getSkipReason(label) {
     await sleep(rand(1500, 3000));
     stopIfLoggedOut();
 
-    if (treePresent()) {
+    if (treePresent(caseRef)) {
       await settle();
       return;
     }
@@ -393,7 +496,7 @@ function getSkipReason(label) {
     await sleep(rand(400, 900));
     openBtn.click();
 
-    const treeBack = await waitFor(treePresent, CFG.recoveryTreeTimeoutMs, 700);
+    const treeBack = await waitFor(() => treePresent(caseRef), CFG.recoveryTreeTimeoutMs, 700);
     if (!treeBack) {
       throw fatal("Recovery failed: evrak tree did not load after reopening the dosya.");
     }
@@ -402,253 +505,167 @@ function getSkipReason(label) {
     await sleep(rand(1500, 2500));
   }
 
-  // --------------------------------------------------------------------------
-
-  async function processVisibleNodesPass(caseRef, afterDate, dateFilteredKeys) {
-    let state = loadState();
-    let clicked = 0;
-
-    const nodes = [...document.querySelectorAll('li.dx-treeview-node[role="treeitem"]')];
-
-    console.log("Scanning visible nodes:", nodes.length);
-
+  async function processVisibleNodesPass(caseRef, afterDate, run) {
+    const nodes = [...document.querySelectorAll(TREE_NODE)];
     for (const node of nodes) {
       stopIfLoggedOut();
-
-      // Tree was rebuilt (recovery / rerender) — these node references are dead.
-      if (!node.isConnected) return { clicked, rescan: true };
+      if (!node.isConnected || !treePresent(caseRef)) return true;
 
       const btn = getDirectDownloadButton(node);
-      if (!btn || !visible(btn)) continue;
+      if (!visible(btn)) continue;
 
       const key = getNodeKey(node);
       const legacyKey = getLegacyNodeKey(node);
       const label = getNodeLabel(node);
-
-      if (afterDate) {
-        const nodeDate = getNodeDate(node);
-        if (nodeDate && nodeDate <= afterDate) {
-          if (!dateFilteredKeys.has(key)) {
-            dateFilteredKeys.add(key);
-            console.log(`Skipping (not after ${formatDateTR(afterDate)}, file date ${formatDateTR(nodeDate)}):`, label);
-          }
-          continue;
-        }
-        if (!nodeDate) {
-          console.warn("Could not determine date for node (downloading anyway):", label);
-        }
-      }
-
-      if (state.done[key] || state.done[legacyKey]) continue;
-
-      state.skipped = state.skipped || {};
-      if (state.skipped[key] || state.skipped[legacyKey]) continue;
-
-      state.notFound = state.notFound || {};
-      const nf = state.notFound[key] || state.notFound[legacyKey];
-      if (nf && (nf.attempts || 1) >= CFG.maxNotFoundAttempts) continue;
-
-      const skipReason = getSkipReason(label);
-
-      if (skipReason) {
-        console.log(`Skipping due to keyword "${skipReason}":`, label);
-
-        state = loadState();
-        state.skipped = state.skipped || {};
-        state.skipped[key] = {
-          label,
-          reason: skipReason,
-          at: new Date().toISOString()
-        };
-        saveState(state);
-
+      const nodeDate = afterDate && getNodeDate(node);
+      if (nodeDate && nodeDate <= afterDate) {
+        run.dateFilteredKeys.add(key);
         continue;
       }
 
-      console.log("Downloading:", label);
+      let state = loadState();
+      const absent = state.notFound[key] || state.notFound[legacyKey];
+      if (run.failedKeys.has(key) ||
+          state.done[key] || state.done[legacyKey] ||
+          state.skipped[key] || state.skipped[legacyKey] ||
+          state.dssFailed[key] || state.dssFailed[legacyKey] ||
+          (absent && (absent.attempts || 1) >= CFG.maxNotFoundAttempts)) continue;
 
-      try {
-        const ok = await clickDownloadForNode(node);
-        if (!ok) continue;
-
-        // Pacing delay doubles as time for UYAP to either start the download
-        // or bounce us out with "bu evrak bulunamadı".
-        await waitDownload();
-
-        const swalText = getSwalText();
-        const bounced = !treePresent();
-
-        if (!bounced && !swalText) {
-          state = loadState();
-          state.done[key] = {
-            label,
-            at: new Date().toISOString()
-          };
-          saveState(state);
-
-          clicked++;
-
-          if (clicked % CFG.longBreakEvery === 0) {
-            console.log("Long break...");
-            await waitLong();
-          }
-
-          continue;
-        }
-
-        // Download did not go through — quarantine this evrak so we don't
-        // re-click it after recovery and bounce forever.
-        console.warn("Problem after download click:", label, swalText || "(redirected out of evrak tree)");
-        state = loadState();
-        state.notFound = state.notFound || {};
-        const prev = state.notFound[key] || state.notFound[legacyKey];
-        state.notFound[key] = {
-          label,
-          message: swalText || "redirected out of evrak tree",
-          attempts: (prev?.attempts || 0) + 1,
-          at: new Date().toISOString()
-        };
+      const skipReason = getSkipReason(label);
+      if (skipReason) {
+        state.skipped[key] = { label, reason: skipReason, at: new Date().toISOString() };
         saveState(state);
-
-        dismissSwal();
-
-        if (bounced) {
-          await recoverToCase(caseRef);
-          return { clicked, rescan: true };
-        }
-
-      } catch (e) {
-        if (e && e.__fatal) throw e;
-        console.error("Failed:", label, e);
-        state = loadState();
-        state.failed = state.failed || [];
-        state.failed.push({
-          label,
-          key,
-          error: String(e?.message || e),
-          at: new Date().toISOString()
-        });
-        saveState(state);
-        await waitDownload();
+        continue;
       }
-    }
+      if (afterDate && !nodeDate) console.warn("Unknown document date; requesting download:", label);
 
-    return { clicked, rescan: false };
+      let method;
+      try {
+        method = await downloadWithRetry(node, btn, caseRef, label);
+      } catch (error) {
+        if (error instanceof AuthError || error.__fatal) throw error;
+
+        state = loadState();
+        const entry = { label, at: new Date().toISOString() };
+        if (error instanceof DssError && node.isConnected && treePresent(caseRef)) {
+          state.dssFailed[key] = { ...entry, pid: error.pid, message: error.message };
+        } else if (error instanceof NotFoundError) {
+          state.notFound[key] = { ...entry, message: error.message, attempts: (absent?.attempts || 0) + 1 };
+        } else {
+          state.failed.push({ ...entry, key, error: String(error.message || error) });
+        }
+        run.failedKeys.add(key);
+        saveState(state);
+        console.warn("Download failed:", label, error.message);
+        if (!treePresent(caseRef)) return true;
+        await waitDownload();
+        continue;
+      }
+
+      if (!method) return true;
+      state = loadState();
+      state.done[key] = { label, method, at: new Date().toISOString() };
+      if (state.noUrl && typeof state.noUrl === "object") {
+        delete state.noUrl[key];
+        delete state.noUrl[legacyKey];
+      }
+      saveState(state);
+      run.requested++;
+      if (run.requested % CFG.longBreakEvery === 0) await waitLong();
+      else if (method === "link") await waitDownload();
+    }
+    return false;
   }
 
-  async function expandOneVisibleCollapsedFolder(afterDate) {
-    const collapsed = [...document.querySelectorAll(
-      'li.dx-treeview-node[role="treeitem"][aria-expanded="false"]'
-    )].filter(node => {
-      if (!visible(node)) return false;
-      if (afterDate) {
-        const nodeDate = getNodeDate(node);
-        if (nodeDate && nodeDate <= afterDate) return false;
+  async function expandOneVisibleCollapsedFolder(triedFolders) {
+    // A child can have a more recent date than the folder containing it.
+    const nodes = [...document.querySelectorAll(TREE_NODE + '[aria-expanded="false"]')];
+    for (const node of nodes) {
+      const toggle = getDirectExpandButton(node);
+      if (!visible(node) || !toggle || triedFolders.has(node)) continue;
+
+      triedFolders.add(node);
+      console.log("Expanding:", getNodeLabel(node));
+      node.scrollIntoView({ block: "center", inline: "nearest" });
+      await sleep(rand(300, 800));
+      if (toggle.isConnected) toggle.click();
+      await waitExpand();
+      await settle();
+      if (node.isConnected && node.getAttribute("aria-expanded") === "false") {
+        console.warn("Folder did not expand:", getNodeLabel(node));
       }
       return true;
-    });
-
-    if (!collapsed.length) return false;
-
-    const node = collapsed[0];
-    const label = getNodeLabel(node);
-    const toggle = getDirectExpandButton(node);
-
-    if (!toggle) return false;
-
-    console.log("Expanding:", label);
-    node.scrollIntoView({ block: "center", inline: "nearest" });
-    await sleep(rand(300, 800));
-    toggle.click();
-    await waitExpand();
-    await settle();
-
-    return true;
+    }
+    return false;
   }
 
-  try {
-    console.log("FAST UYAP downloader started.");
-    console.log("Progress:", loadState());
+  window.uyapReport = function () {
+    const rows = Object.values(loadState().dssFailed);
+    console.table(rows);
+    return rows;
+  };
 
-    const rootNode = document.querySelector("li.dx-treeview-root-node[aria-label]") ||
-                     document.querySelector('li.dx-treeview-node[aria-level="1"]');
-    if (!rootNode) {
+  window.uyapRetryDssFailed = function () {
+    if (window.__UYAP_DOWNLOADER_RUNNING__) {
+      console.warn("Wait for the current run to end before clearing DSS failures.");
+      return;
+    }
+    const state = loadState();
+    const count = Object.keys(state.dssFailed).length;
+    state.dssFailed = {};
+    saveState(state);
+    console.log(count + " DSS failures cleared. Rerun the downloader to retry.");
+  };
+
+  try {
+    stopIfLoggedOut();
+    const rootLabel = getRootLabel();
+    if (!rootLabel) {
       alert("Evrak tree not found. Open a dosya (Dosya Görüntüle) so the evrak tree is visible, then rerun.");
       return;
     }
 
     const { cancelled, date: afterDate } = askAfterDate();
-    if (cancelled) {
-      console.log("Cancelled by user.");
-      return;
-    }
-    console.log(
-      afterDate
-        ? `Date filter active: downloading files strictly after ${formatDateTR(afterDate)} (${afterDate}).`
-        : "Date filter: none (downloading all dates)."
-    );
+    if (cancelled) return;
+    console.log(afterDate ? "Downloading files after " + formatDateTR(afterDate) : "Downloading all dates");
 
-    const rootLabel = rootNode.getAttribute("aria-label") || getNodeLabel(rootNode);
-    const caseRef = {
-      rootLabel,
-      dosyaNo: (rootLabel.match(/\b\d{4}\/\d+\b/) || [null])[0]
-    };
-    console.log("Case:", caseRef);
-
-    let totalClicked = 0;
-    let expanded = 0;
-    const dateFilteredKeys = new Set();
+    const caseRef = { rootLabel, dosyaNo: rootLabel.match(/\b\d{4}\/\d+\b/)?.[0] };
+    const run = { requested: 0, dateFilteredKeys: new Set(), failedKeys: new Set() };
+    let triedFolders = new WeakSet();
+    let foldersTried = 0;
 
     while (true) {
       stopIfLoggedOut();
-
-      if (!treePresent()) {
-        console.warn("Evrak tree is gone — attempting recovery.");
+      if (!treePresent(caseRef)) {
         await recoverToCase(caseRef);
+        triedFolders = new WeakSet();
+      }
+      if (await processVisibleNodesPass(caseRef, afterDate, run)) {
+        await settle();
         continue;
       }
+      if (!await expandOneVisibleCollapsedFolder(triedFolders)) break;
 
-      // Download whatever is currently visible first.
-      const pass = await processVisibleNodesPass(caseRef, afterDate, dateFilteredKeys);
-      totalClicked += pass.clicked;
-      if (pass.rescan) continue;
-
-      // Then expand only one folder.
-      const didExpand = await expandOneVisibleCollapsedFolder(afterDate);
-
-      if (!didExpand) {
-        // Final pass after all folders expanded.
-        const finalPass = await processVisibleNodesPass(caseRef, afterDate, dateFilteredKeys);
-        totalClicked += finalPass.clicked;
-        if (finalPass.rescan) continue;
-        break;
-      }
-
-      expanded++;
-
-      if (expanded % 25 === 0) {
-        console.log(`Expanded ${expanded} folders so far; taking short stability break.`);
-        await sleep(rand(8000, 16000));
-      }
+      foldersTried++;
+      if (foldersTried % 25 === 0) await sleep(rand(8000, 16000));
     }
 
-    const st = loadState();
-    console.log("Finished.");
+    const state = loadState();
     console.table({
-      expanded,
-      clickedThisRun: totalClicked,
-      skippedByDate: dateFilteredKeys.size,
-      savedDone: Object.keys(st.done || {}).length,
-      notFound: Object.keys(st.notFound || {}).length,
-      failed: (st.failed || []).length,
+      foldersTried,
+      downloadRequestsThisRun: run.requested,
+      skippedByDate: run.dateFilteredKeys.size,
+      savedProgress: Object.keys(state.done).length,
+      notFound: Object.keys(state.notFound).length,
+      dssFailed: Object.keys(state.dssFailed).length,
+      failuresThisRun: run.failedKeys.size,
       recoveries
     });
-
-    const nf = Object.values(st.notFound || {});
-    if (nf.length) {
-      console.warn("Evrak UYAP refused to serve (try these manually via Evrak Görüntüle):");
-      console.table(nf.map(x => ({ label: x.label, message: x.message, attempts: x.attempts })));
-    }
+    if (Object.keys(state.notFound).length) console.table(Object.values(state.notFound));
+    if (Object.keys(state.dssFailed).length) console.log("DSS failure details: uyapReport()");
+  } catch (error) {
+    if (!(error instanceof AuthError)) throw error;
+    alert("UYAP oturumu sona erdi veya erişim reddedildi.\n\nTekrar giriş yapıp aynı evrak ağacında scripti çalıştır.");
 
   } finally {
     window.__UYAP_DOWNLOADER_RUNNING__ = false;
